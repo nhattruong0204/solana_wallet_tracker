@@ -1,0 +1,67 @@
+[project]
+name = "sol-wallet-tracker"
+version = "1.0.0"
+description = "High-performance Solana wallet tracker for monitoring early buyers and profits"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+keywords = ["solana", "blockchain", "wallet", "tracker", "defi", "crypto"]
+dependencies = [
+    # HTTP & Networking
+    "httpx>=0.27.0",
+    "websockets>=12.0",
+    "aiohttp>=3.9.0",
+    
+    # Solana
+    "solana>=0.34.0",
+    "solders>=0.21.0",
+    
+    # Data & Validation
+    "pydantic>=2.7.0",
+    
+    # CLI & Display
+    "rich>=13.7.0",
+    
+    # Async utilities
+    "asyncio-throttle>=1.0.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "pytest-cov>=4.1.0",
+    "black>=24.0.0",
+    "ruff>=0.3.0",
+    "mypy>=1.8.0",
+]
+
+[project.scripts]
+wallet-tracker = "wallet_tracker.cli:main"
+wt = "wallet_tracker.cli:main"
+
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+
+[tool.black]
+line-length = 100
+target-version = ["py310", "py311", "py312"]
+
+[tool.ruff]
+line-length = 100
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
