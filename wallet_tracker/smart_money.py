@@ -634,6 +634,148 @@ class SmartMoneyTracker:
         
         return profiles
     
+    async def get_top_traders(
+        self,
+        mint: str,
+        top_n: int = 15,
+        scan_txs: int = 5000,
+        save_to_db: bool = False,
+        add_to_watchlist: bool = False,
+    ) -> list[WalletProfile]:
+        """
+        Get top N most profitable traders for a token.
+        
+        This method:
+        1. Scans pool transactions for the token
+        2. Calculates realized + unrealized PnL for each wallet
+        3. Returns top N wallets sorted by total PnL
+        4. Optionally saves to database and adds to watchlist
+        
+        Args:
+            mint: Token mint address
+            top_n: Number of top traders to return (default 15)
+            scan_txs: Number of transactions to scan (default 5000)
+            save_to_db: Save wallet profiles to smart_money_wallets table
+            add_to_watchlist: Also add wallets to the regular watchlist for tracking
+            
+        Returns:
+            List of WalletProfile sorted by total PnL (highest first)
+        """
+        logger.info(f"Finding top {top_n} traders for token {mint[:8]}...")
+        
+        # Get token info
+        pair = await self.dex.get_best_pair(mint)
+        if not pair:
+            raise ValueError(f"No trading pair found for {mint}")
+        
+        token_creation_ts = pair.created_at
+        current_price = pair.price_native
+        
+        # Scan pool transactions
+        logger.info(f"Scanning {scan_txs} transactions from pool {pair.pair_address[:8]}...")
+        swaps = await self.helius.extract_pool_swaps(
+            pool_address=pair.pair_address,
+            target_mint=mint,
+            scan_txs=scan_txs,
+        )
+        
+        if not swaps:
+            logger.warning("No swap events found")
+            return []
+        
+        logger.info(f"Found {len(swaps)} swap events")
+        
+        # Group swaps by wallet
+        swaps_by_wallet: dict[str, list] = defaultdict(list)
+        for swap in swaps:
+            swaps_by_wallet[swap.user].append(swap)
+        
+        logger.info(f"Processing {len(swaps_by_wallet)} unique wallets...")
+        
+        # Build wallet profiles
+        wallet_profiles: list[WalletProfile] = []
+        
+        # Process wallets in batches for efficiency
+        wallet_addresses = list(swaps_by_wallet.keys())
+        batch_size = 20
+        
+        for i in range(0, len(wallet_addresses), batch_size):
+            batch = wallet_addresses[i:i + batch_size]
+            
+            tasks = [
+                self._build_wallet_profile(
+                    address=addr,
+                    swaps=swaps_by_wallet[addr],
+                    mint=mint,
+                    current_price=current_price,
+                    token_creation_ts=token_creation_ts,
+                )
+                for addr in batch
+            ]
+            
+            profiles = await asyncio.gather(*tasks, return_exceptions=True)
+            
+            for profile in profiles:
+                if isinstance(profile, WalletProfile):
+                    # Classify the wallet
+                    profile = self.classifier.classify(profile, token_creation_ts)
+                    wallet_profiles.append(profile)
+        
+        # Sort by total PnL (realized + unrealized)
+        wallet_profiles.sort(key=lambda w: w.token_total_pnl, reverse=True)
+        
+        # Get top N
+        top_traders = wallet_profiles[:top_n]
+        
+        # Save to database if requested
+        if save_to_db and top_traders:
+            logger.info(f"Saving {len(top_traders)} wallets to database...")
+            for profile in top_traders:
+                self.storage.add_smart_money_wallet(
+                    address=profile.address,
+                    primary_label=profile.primary_label.value,
+                    labels=[l.value for l in profile.labels],
+                    confidence_score=profile.confidence_score,
+                    sol_balance=profile.sol_balance,
+                    total_pnl=profile.token_total_pnl,
+                    total_realized_pnl=profile.token_realized_pnl,
+                    win_rate=profile.win_rate,
+                    total_trades=profile.total_trades,
+                    winning_trades=profile.winning_trades,
+                    tokens_traded=1,
+                    first_seen_ts=profile.first_seen_ts,
+                    last_activity_ts=profile.last_activity_ts,
+                    is_monitored=add_to_watchlist,
+                )
+                
+                # Store token-specific stats
+                self.storage.add_wallet_token_stats(
+                    wallet=profile.address,
+                    token_mint=mint,
+                    token_symbol=pair.base_symbol,
+                    entry_ts=profile.token_entry_ts,
+                    entry_price=profile.token_entry_price,
+                    holdings=profile.token_holdings,
+                    realized_pnl=profile.token_realized_pnl,
+                    unrealized_pnl=profile.token_unrealized_pnl,
+                    total_pnl=profile.token_total_pnl,
+                    roi_percent=profile.token_roi_percent,
+                )
+        
+        # Also add to regular watchlist if requested
+        if add_to_watchlist and top_traders:
+            logger.info(f"Adding {len(top_traders)} wallets to watchlist...")
+            for profile in top_traders:
+                self.storage.add_wallet(
+                    address=profile.address,
+                    label=f"top_trader_{pair.base_symbol}",
+                    tags=["top_trader", pair.base_symbol.lower()],
+                    notes=f"Top trader for {pair.base_symbol} with PnL: {profile.token_total_pnl:.4f} SOL",
+                )
+        
+        logger.info(f"Found top {len(top_traders)} traders")
+        return top_traders
+
     async def monitor_smart_money_activity(
         self,
         callback,

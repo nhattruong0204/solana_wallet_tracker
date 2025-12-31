@@ -361,37 +361,38 @@ async def cmd_smart_money(args: argparse.Namespace) -> None:
     console.print(Panel(f"🧠 Smart Money Analysis: [bold]{args.mint[:12]}...[/bold]", style="magenta"))
     
     engine = WalletTrackerEngine()
-    smart_tracker = SmartMoneyTracker(engine.storage)
+    smart_tracker = SmartMoneyTracker(
+        storage=engine.storage,
+        helius_client=engine.helius,
+        dex_client=engine.dex,
+        solana_client=engine.solana,
+    )
     
     try:
-        # First scan the token
-        with console.status("[bold green]Scanning token for early buyers..."):
-            pair, wallet_stats = await engine.analyze_token(
+        # Analyze token for smart money
+        with console.status("[bold magenta]Analyzing smart money..."):
+            analysis = await smart_tracker.analyze_token_smart_money(
                 mint=args.mint,
+                top_n=args.top,
                 scan_txs=args.scan_txs,
-                earliest_wallets=args.earliest_wallets,
             )
         
         # Display token info
         console.print()
-        console.print(f"[bold]Token:[/bold] {pair.base_symbol} ({pair.base_name})")
-        console.print(f"[bold]Price:[/bold] ${pair.price_usd:,.8f}")
-        console.print(f"[bold]Liquidity:[/bold] ${pair.liquidity_usd:,.0f}")
+        console.print(f"[bold]Token:[/bold] {analysis.token_symbol} ({analysis.token_name})")
+        console.print(f"[bold]Price:[/bold] ${analysis.current_price_usd:,.8f}")
         console.print()
         
-        # Analyze and classify wallets
-        with console.status("[bold magenta]Classifying wallets..."):
-            profiles = await smart_tracker.analyze_token_wallets(
-                mint=args.mint,
-                wallet_stats=wallet_stats,
-                current_price=pair.price_native,
-                helius_client=engine.helius,
-                solana_client=engine.solana,
-            )
+        if not analysis.top_profitable:
+            console.print("[yellow]No profitable wallets found for this token.[/yellow]")
+            console.print("Try increasing --scan-txs or check if the token has enough trading activity.")
+            return
+        
+        profiles = analysis.top_profitable[:args.top]
         
         # Display top smart money wallets
         table = Table(
-            title=f"🏆 Top {args.top} Smart Money Wallets - {pair.base_symbol}",
+            title=f"🏆 Top {len(profiles)} Smart Money Wallets - {analysis.token_symbol}",
             box=box.ROUNDED,
             show_header=True,
             header_style="bold magenta",
@@ -402,16 +403,8 @@ async def cmd_smart_money(args: argparse.Namespace) -> None:
         table.add_column("Label", justify="center")
         table.add_column("Score", justify="right")
         table.add_column("SOL Bal", justify="right")
-        table.add_column("Holdings", justify="right")
         table.add_column("Total PnL", justify="right", style="bold")
         table.add_column("Win Rate", justify="right")
-        
-        # Sort by score and total PnL
-        sorted_profiles = sorted(
-            profiles,
-            key=lambda p: (p.total_pnl, p.confidence_score),
-            reverse=True
-        )[:args.top]
         
         label_emoji = {
             WalletLabel.SMART_MONEY: "🧠",
@@ -421,25 +414,19 @@ async def cmd_smart_money(args: argparse.Namespace) -> None:
             WalletLabel.DIAMOND_HANDS: "💎",
             WalletLabel.PAPER_HANDS: "📄",
             WalletLabel.NEW_WALLET: "🆕",
-            WalletLabel.COPY_TRADER: "📋",
-            WalletLabel.MEV_BOT: "🤖",
-            WalletLabel.MARKET_MAKER: "⚖️",
+            WalletLabel.BOT: "🤖",
+            WalletLabel.EARLY_BUYER: "⚡",
+            WalletLabel.INFLUENCER: "⭐",
+            WalletLabel.EXCHANGE: "🏦",
             WalletLabel.UNKNOWN: "❓",
         }
         
-        for i, profile in enumerate(sorted_profiles, 1):
+        for i, profile in enumerate(profiles, 1):
             rank = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else str(i)
             pnl_color = "green" if profile.total_pnl >= 0 else "red"
             
             emoji = label_emoji.get(profile.primary_label, "❓")
             label_str = f"{emoji} {profile.primary_label.value}"
-            
-            # Find holdings from wallet_stats
-            holdings = 0.0
-            for ws in wallet_stats:
-                if ws.address == profile.address:
-                    holdings = ws.current_holdings
-                    break
             
             table.add_row(
                 rank,
@@ -447,7 +434,6 @@ async def cmd_smart_money(args: argparse.Namespace) -> None:
                 label_str,
                 f"{profile.confidence_score:.2f}",
                 f"{profile.sol_balance:,.2f}",
-                f"{holdings:,.2f}",
                 f"[{pnl_color}]{profile.total_pnl:+,.4f}[/{pnl_color}]",
                 f"{profile.win_rate:.1f}%",
             )
@@ -516,6 +502,154 @@ async def cmd_smart_money(args: argparse.Namespace) -> None:
                 for p in profiles:
                     f.write(f"{p.address},{p.primary_label.value},{p.confidence_score:.4f},{p.sol_balance:.4f},{p.total_pnl:.4f},{p.win_rate:.2f}\n")
             console.print(f"[green]✓[/green] Exported to {export_path}")
+        
+    finally:
+        await engine.close()
+
+
+async def cmd_top_traders(args: argparse.Namespace) -> None:
+    """Fetch top N most profitable traders for a token and save to database."""
+    console.print(Panel(f"💰 Top Traders Analysis: [bold]{args.mint[:12]}...[/bold]", style="green"))
+    
+    engine = WalletTrackerEngine()
+    smart_tracker = SmartMoneyTracker(
+        storage=engine.storage,
+        helius_client=engine.helius,
+        dex_client=engine.dex,
+        solana_client=engine.solana,
+    )
+    
+    try:
+        # Get token info first for display
+        pair = await engine.dex.get_best_pair(args.mint)
+        if pair:
+            console.print(f"[bold]Token:[/bold] {pair.base_symbol} ({pair.base_name})")
+            console.print(f"[bold]Price:[/bold] ${pair.price_usd:,.8f} ({pair.price_native:.8f} SOL)")
+            console.print()
+        
+        # Fetch top traders
+        with console.status(f"[bold green]Scanning transactions and calculating PnL for top {args.top} traders..."):
+            top_traders = await smart_tracker.get_top_traders(
+                mint=args.mint,
+                top_n=args.top,
+                scan_txs=args.scan_txs,
+                save_to_db=True,  # Always save to database
+                add_to_watchlist=args.watchlist,
+            )
+        
+        if not top_traders:
+            console.print("[yellow]No traders found for this token.[/yellow]")
+            console.print("The token might have very limited trading activity.")
+            return
+        
+        # Display results
+        symbol = pair.base_symbol if pair else "TOKEN"
+        
+        table = Table(
+            title=f"🏆 Top {len(top_traders)} Most Profitable Traders - {symbol}",
+            box=box.ROUNDED,
+            show_header=True,
+            header_style="bold green",
+        )
+        
+        table.add_column("#", justify="right", style="cyan", width=4)
+        table.add_column("Wallet Address", style="dim")
+        table.add_column("Label", justify="center")
+        table.add_column("Realized PnL", justify="right")
+        table.add_column("Unrealized PnL", justify="right")
+        table.add_column("Total PnL", justify="right", style="bold")
+        table.add_column("ROI %", justify="right")
+        table.add_column("Holdings", justify="right")
+        table.add_column("Trades", justify="right")
+        
+        label_emoji = {
+            WalletLabel.SMART_MONEY: "🧠",
+            WalletLabel.WHALE: "🐋",
+            WalletLabel.DEVELOPER: "👨‍💻",
+            WalletLabel.SNIPER: "🎯",
+            WalletLabel.DIAMOND_HANDS: "💎",
+            WalletLabel.PAPER_HANDS: "📄",
+            WalletLabel.NEW_WALLET: "🆕",
+            WalletLabel.BOT: "🤖",
+            WalletLabel.EARLY_BUYER: "⚡",
+            WalletLabel.INFLUENCER: "⭐",
+            WalletLabel.EXCHANGE: "🏦",
+            WalletLabel.UNKNOWN: "❓",
+        }
+        
+        total_pnl_sum = 0.0
+        for i, profile in enumerate(top_traders, 1):
+            rank = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else str(i)
+            
+            # PnL colors
+            realized_color = "green" if profile.token_realized_pnl >= 0 else "red"
+            unrealized_color = "green" if profile.token_unrealized_pnl >= 0 else "red"
+            total_color = "green" if profile.token_total_pnl >= 0 else "red"
+            roi_color = "green" if profile.token_roi_percent >= 0 else "red"
+            
+            emoji = label_emoji.get(profile.primary_label, "❓")
+            label_str = f"{emoji} {profile.primary_label.value}"
+            
+            table.add_row(
+                rank,
+                format_address(profile.address),
+                label_str,
+                f"[{realized_color}]{profile.token_realized_pnl:+,.4f}[/{realized_color}] SOL",
+                f"[{unrealized_color}]{profile.token_unrealized_pnl:+,.4f}[/{unrealized_color}] SOL",
+                f"[{total_color}]{profile.token_total_pnl:+,.4f}[/{total_color}] SOL",
+                f"[{roi_color}]{profile.token_roi_percent:+,.1f}%[/{roi_color}]",
+                f"{profile.token_holdings:,.2f}",
+                str(profile.total_trades),
+            )
+            total_pnl_sum += profile.token_total_pnl
+        
+        console.print(table)
+        
+        # Summary stats
+        console.print()
+        avg_pnl = total_pnl_sum / len(top_traders) if top_traders else 0
+        profitable_count = sum(1 for t in top_traders if t.token_total_pnl > 0)
+        avg_roi = sum(t.token_roi_percent for t in top_traders) / len(top_traders) if top_traders else 0
+        
+        console.print("[bold]📊 Summary:[/bold]")
+        console.print(f"  • Wallets analyzed: {len(top_traders)}")
+        console.print(f"  • Profitable wallets: {profitable_count}/{len(top_traders)} ({profitable_count/len(top_traders)*100:.1f}%)")
+        console.print(f"  • Combined PnL: {format_pnl(total_pnl_sum, 4)}")
+        console.print(f"  • Average PnL: {format_pnl(avg_pnl, 4)}")
+        console.print(f"  • Average ROI: {avg_roi:+,.1f}%")
+        
+        # Wallet labels breakdown
+        label_counts: dict[str, int] = {}
+        for p in top_traders:
+            label = p.primary_label.value
+            label_counts[label] = label_counts.get(label, 0) + 1
+        
+        console.print()
+        console.print("[bold]🏷️ Trader Classification:[/bold]")
+        for label, count in sorted(label_counts.items(), key=lambda x: -x[1]):
+            emoji = label_emoji.get(WalletLabel(label), "❓")
+            console.print(f"  • {emoji} {label}: {count} wallets")
+        
+        # Confirmation messages
+        console.print()
+        console.print(f"[green]✓[/green] Saved {len(top_traders)} top traders to database (smart_money_wallets table)")
+        
+        if args.watchlist:
+            console.print(f"[green]✓[/green] Added {len(top_traders)} wallets to watchlist for monitoring")
+        
+        # Export if requested
+        if args.export:
+            export_path = Path(args.export)
+            with open(export_path, "w") as f:
+                f.write("address,label,realized_pnl,unrealized_pnl,total_pnl,roi_percent,holdings,trades\n")
+                for p in top_traders:
+                    f.write(f"{p.address},{p.primary_label.value},{p.token_realized_pnl:.6f},{p.token_unrealized_pnl:.6f},{p.token_total_pnl:.6f},{p.token_roi_percent:.2f},{p.token_holdings:.6f},{p.total_trades}\n")
+            console.print(f"[green]✓[/green] Exported to {export_path}")
+        
+        # Tips
+        console.print()
+        console.print("[dim]💡 Tip: Use 'wallet-tracker smart-money-list' to view all saved wallets[/dim]")
+        console.print("[dim]💡 Tip: Use 'wallet-tracker monitor-smart-money' to track their activity[/dim]")
         
     finally:
         await engine.close()
@@ -598,7 +732,12 @@ async def cmd_monitor_smart_money(args: argparse.Namespace) -> None:
     console.print(Panel("👁️ Smart Money Activity Monitor", style="cyan"))
     
     engine = WalletTrackerEngine()
-    smart_tracker = SmartMoneyTracker(engine.storage)
+    smart_tracker = SmartMoneyTracker(
+        storage=engine.storage,
+        helius_client=engine.helius,
+        dex_client=engine.dex,
+        solana_client=engine.solana,
+    )
     
     # Setup shutdown handler
     shutdown_event = asyncio.Event()
@@ -876,7 +1015,12 @@ async def cmd_bot(args: argparse.Namespace) -> None:
             await telegram.answer_callback(callback["id"], f"Error: {e}", show_alert=True)
     
     # Smart Money Telegram commands
-    smart_tracker = SmartMoneyTracker(engine.storage)
+    smart_tracker = SmartMoneyTracker(
+        storage=engine.storage,
+        helius_client=engine.helius,
+        dex_client=engine.dex,
+        solana_client=engine.solana,
+    )
     
     @telegram.command("smartmoney")
     async def handle_smartmoney(message: dict, args: str):
@@ -1335,6 +1479,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="Polling interval in seconds (default: 5.0)",
     )
     
+    # Top Traders command
+    top_traders = subparsers.add_parser(
+        "top-traders",
+        help="Find and save top N most profitable traders for a token",
+    )
+    top_traders.add_argument(
+        "--mint", "-m",
+        required=True,
+        help="Token mint address",
+    )
+    top_traders.add_argument(
+        "--top",
+        type=int,
+        default=15,
+        help="Number of top traders to find (default: 15)",
+    )
+    top_traders.add_argument(
+        "--scan-txs",
+        type=int,
+        default=5000,
+        help="Number of pool transactions to scan (default: 5000)",
+    )
+    top_traders.add_argument(
+        "--watchlist",
+        action="store_true",
+        help="Also add wallets to the regular watchlist for tracking",
+    )
+    top_traders.add_argument(
+        "--export",
+        type=str,
+        default=None,
+        help="Export results to CSV file",
+    )
+    
     return parser
 
 
@@ -1363,6 +1541,8 @@ def main() -> None:
         asyncio.run(cmd_smart_money_list(args))
     elif args.command == "monitor-smart-money":
         asyncio.run(cmd_monitor_smart_money(args))
+    elif args.command == "top-traders":
+        asyncio.run(cmd_top_traders(args))
     else:
         parser.print_help()
 
