@@ -8,7 +8,9 @@ A high-performance Solana wallet tracker for monitoring early buyers and their p
 - 🎯 **Early Buyer Detection** - Automatically find wallets that bought tokens early
 - 💰 **PnL Tracking** - Calculate realized/unrealized profits using FIFO method
 - 📊 **Leaderboard** - Rank wallets by profitability
-- 🤖 **Telegram Bot** - Interactive bot for monitoring on the go
+- � **Smart Money Classification** - Automatically classify wallets (Smart Money, Whale, Developer, Sniper, etc.)
+- 📈 **Wallet Monitoring** - Track activity from classified smart money wallets
+- �🤖 **Telegram Bot** - Interactive bot for monitoring on the go
 - 💾 **Persistent Storage** - SQLite database for historical data
 - ⚡ **Async Architecture** - Built for speed with async/await
 
@@ -101,6 +103,57 @@ Interactive monitoring via Telegram:
 wallet-tracker bot
 ```
 
+### Smart Money Commands
+
+#### Analyze & Classify Smart Money
+Extract top profitable wallets and classify them automatically:
+
+```bash
+# Basic smart money analysis
+wallet-tracker smart-money --mint <TOKEN_MINT_ADDRESS>
+
+# Save to database and enable monitoring
+wallet-tracker smart-money --mint <MINT> --save --monitor
+
+# Export results to CSV
+wallet-tracker smart-money --mint <MINT> --export smart_wallets.csv --top 15
+```
+
+**Wallet Classifications:**
+- 🧠 **Smart Money** - High PnL, good win rate, early buyer
+- 🐋 **Whale** - Large SOL balance (>100 SOL)
+- 👨‍💻 **Developer** - Pool creator/insider
+- 🎯 **Sniper** - Very early entry (first 30 seconds)
+- 💎 **Diamond Hands** - Long hold duration, >50% holdings
+- 📄 **Paper Hands** - Sold >90% of position
+- 🆕 **New Wallet** - Account age <30 days
+- 📋 **Copy Trader** - Similar trades to smart money
+- 🤖 **MEV Bot** - Multiple swaps in same block
+- ⚖️ **Market Maker** - Many small balanced trades
+
+#### List Saved Smart Money Wallets
+
+```bash
+# List all saved wallets
+wallet-tracker smart-money-list
+
+# Filter by label
+wallet-tracker smart-money-list --label smart_money
+
+# Sort by different metrics
+wallet-tracker smart-money-list --sort win_rate --min-pnl 10
+```
+
+#### Monitor Smart Money Activity
+
+```bash
+# Monitor all flagged wallets
+wallet-tracker monitor-smart-money
+
+# Custom polling interval
+wallet-tracker monitor-smart-money --interval 3.0
+```
+
 ### Telegram Bot Commands
 
 - `/scan <mint>` - Analyze token & find early buyers
@@ -108,6 +161,9 @@ wallet-tracker bot
 - `/stop` - Stop all watching
 - `/wallet <address> <mint>` - Get wallet PnL
 - `/leaderboard <mint>` - Show top wallets
+- `/smartmoney <mint> [save]` - Analyze & classify smart money
+- `/smartlist [label]` - List saved smart money wallets
+- `/monitor <wallet> [on/off]` - Toggle wallet monitoring
 - `/help` - Show help
 
 ## Example Output
@@ -145,7 +201,8 @@ wallet_tracker/
 ├── solana_rpc.py   # Solana RPC client
 ├── telegram.py     # Telegram bot client
 ├── pnl.py          # PnL calculations (FIFO)
-└── storage.py      # SQLite database
+├── storage.py      # SQLite database
+└── smart_money.py  # Smart money detection & classification
 ```
 
 ## Performance Tips
@@ -172,11 +229,14 @@ mypy wallet_tracker/
 ## Roadmap
 
 - [ ] WebSocket real-time streaming
+- [x] Smart Money wallet classification
+- [x] Wallet activity monitoring
 - [ ] Webhook support for serverless deployment
 - [ ] Multi-token watching
 - [ ] Price alerts
 - [ ] Portfolio tracking
 - [ ] Web dashboard
+- [ ] Copy trading alerts
 
 ## License
 

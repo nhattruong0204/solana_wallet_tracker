@@ -27,6 +27,7 @@ from rich import box
 from wallet_tracker.config import get_settings
 from wallet_tracker.tracker import WalletTrackerEngine
 from wallet_tracker.telegram import TelegramClient
+from wallet_tracker.smart_money import SmartMoneyTracker, WalletLabel
 
 console = Console()
 logging.basicConfig(
@@ -355,6 +356,362 @@ async def cmd_leaderboard(args: argparse.Namespace) -> None:
         await engine.close()
 
 
+async def cmd_smart_money(args: argparse.Namespace) -> None:
+    """Analyze a token and extract smart money wallets."""
+    console.print(Panel(f"🧠 Smart Money Analysis: [bold]{args.mint[:12]}...[/bold]", style="magenta"))
+    
+    engine = WalletTrackerEngine()
+    smart_tracker = SmartMoneyTracker(engine.storage)
+    
+    try:
+        # First scan the token
+        with console.status("[bold green]Scanning token for early buyers..."):
+            pair, wallet_stats = await engine.analyze_token(
+                mint=args.mint,
+                scan_txs=args.scan_txs,
+                earliest_wallets=args.earliest_wallets,
+            )
+        
+        # Display token info
+        console.print()
+        console.print(f"[bold]Token:[/bold] {pair.base_symbol} ({pair.base_name})")
+        console.print(f"[bold]Price:[/bold] ${pair.price_usd:,.8f}")
+        console.print(f"[bold]Liquidity:[/bold] ${pair.liquidity_usd:,.0f}")
+        console.print()
+        
+        # Analyze and classify wallets
+        with console.status("[bold magenta]Classifying wallets..."):
+            profiles = await smart_tracker.analyze_token_wallets(
+                mint=args.mint,
+                wallet_stats=wallet_stats,
+                current_price=pair.price_native,
+                helius_client=engine.helius,
+                solana_client=engine.solana,
+            )
+        
+        # Display top smart money wallets
+        table = Table(
+            title=f"🏆 Top {args.top} Smart Money Wallets - {pair.base_symbol}",
+            box=box.ROUNDED,
+            show_header=True,
+            header_style="bold magenta",
+        )
+        
+        table.add_column("#", justify="right", style="cyan", width=4)
+        table.add_column("Wallet", style="dim")
+        table.add_column("Label", justify="center")
+        table.add_column("Score", justify="right")
+        table.add_column("SOL Bal", justify="right")
+        table.add_column("Holdings", justify="right")
+        table.add_column("Total PnL", justify="right", style="bold")
+        table.add_column("Win Rate", justify="right")
+        
+        # Sort by score and total PnL
+        sorted_profiles = sorted(
+            profiles,
+            key=lambda p: (p.total_pnl, p.confidence_score),
+            reverse=True
+        )[:args.top]
+        
+        label_emoji = {
+            WalletLabel.SMART_MONEY: "🧠",
+            WalletLabel.WHALE: "🐋",
+            WalletLabel.DEVELOPER: "👨‍💻",
+            WalletLabel.SNIPER: "🎯",
+            WalletLabel.DIAMOND_HANDS: "💎",
+            WalletLabel.PAPER_HANDS: "📄",
+            WalletLabel.NEW_WALLET: "🆕",
+            WalletLabel.COPY_TRADER: "📋",
+            WalletLabel.MEV_BOT: "🤖",
+            WalletLabel.MARKET_MAKER: "⚖️",
+            WalletLabel.UNKNOWN: "❓",
+        }
+        
+        for i, profile in enumerate(sorted_profiles, 1):
+            rank = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else str(i)
+            pnl_color = "green" if profile.total_pnl >= 0 else "red"
+            
+            emoji = label_emoji.get(profile.primary_label, "❓")
+            label_str = f"{emoji} {profile.primary_label.value}"
+            
+            # Find holdings from wallet_stats
+            holdings = 0.0
+            for ws in wallet_stats:
+                if ws.address == profile.address:
+                    holdings = ws.current_holdings
+                    break
+            
+            table.add_row(
+                rank,
+                format_address(profile.address),
+                label_str,
+                f"{profile.confidence_score:.2f}",
+                f"{profile.sol_balance:,.2f}",
+                f"{holdings:,.2f}",
+                f"[{pnl_color}]{profile.total_pnl:+,.4f}[/{pnl_color}]",
+                f"{profile.win_rate:.1f}%",
+            )
+        
+        console.print(table)
+        
+        # Label distribution
+        console.print()
+        console.print("[bold]📊 Wallet Classification Summary:[/bold]")
+        label_counts: dict[str, int] = {}
+        for p in profiles:
+            label = p.primary_label.value
+            label_counts[label] = label_counts.get(label, 0) + 1
+        
+        for label, count in sorted(label_counts.items(), key=lambda x: -x[1]):
+            pct = count / len(profiles) * 100
+            console.print(f"  • {label}: {count} wallets ({pct:.1f}%)")
+        
+        # Summary stats
+        smart_money_wallets = [p for p in profiles if p.primary_label == WalletLabel.SMART_MONEY]
+        whale_wallets = [p for p in profiles if p.primary_label == WalletLabel.WHALE]
+        
+        console.print()
+        console.print(f"[bold]Summary:[/bold]")
+        console.print(f"  • Total wallets analyzed: {len(profiles)}")
+        console.print(f"  • Smart Money wallets: {len(smart_money_wallets)}")
+        console.print(f"  • Whale wallets: {len(whale_wallets)}")
+        
+        if smart_money_wallets:
+            avg_pnl = sum(p.total_pnl for p in smart_money_wallets) / len(smart_money_wallets)
+            console.print(f"  • Avg Smart Money PnL: {format_pnl(avg_pnl, 4)}")
+        
+        # Save to database if requested
+        if args.save:
+            console.print()
+            with console.status("[bold green]Saving to database..."):
+                for profile in profiles:
+                    engine.storage.add_smart_money_wallet(
+                        address=profile.address,
+                        primary_label=profile.primary_label.value,
+                        labels=[l.value for l in profile.labels],
+                        confidence_score=profile.confidence_score,
+                        sol_balance=profile.sol_balance,
+                        total_portfolio_value_usd=profile.total_portfolio_value_usd,
+                        total_pnl=profile.total_pnl,
+                        total_realized_pnl=profile.total_realized_pnl,
+                        win_rate=profile.win_rate,
+                        total_trades=profile.total_trades,
+                        winning_trades=profile.winning_trades,
+                        tokens_traded=profile.tokens_traded,
+                        first_seen_ts=profile.first_seen_ts,
+                        last_activity_ts=profile.last_activity_ts,
+                        is_monitored=args.monitor,
+                    )
+            
+            console.print(f"[green]✓[/green] Saved {len(profiles)} wallet profiles to database")
+            
+            if args.monitor:
+                console.print(f"[green]✓[/green] Enabled monitoring for all wallets")
+        
+        # Export to file
+        if args.export:
+            export_path = Path(args.export)
+            with open(export_path, "w") as f:
+                f.write("address,label,score,sol_balance,total_pnl,win_rate\n")
+                for p in profiles:
+                    f.write(f"{p.address},{p.primary_label.value},{p.confidence_score:.4f},{p.sol_balance:.4f},{p.total_pnl:.4f},{p.win_rate:.2f}\n")
+            console.print(f"[green]✓[/green] Exported to {export_path}")
+        
+    finally:
+        await engine.close()
+
+
+async def cmd_smart_money_list(args: argparse.Namespace) -> None:
+    """List saved smart money wallets."""
+    console.print(Panel("🧠 Smart Money Wallet Database", style="magenta"))
+    
+    engine = WalletTrackerEngine()
+    
+    try:
+        wallets = engine.storage.get_smart_money_wallets(
+            label=args.label,
+            min_pnl=args.min_pnl,
+            is_monitored=True if args.monitored_only else None,
+            limit=args.limit,
+            order_by=args.sort,
+        )
+        
+        if not wallets:
+            console.print("[yellow]No smart money wallets found.[/yellow]")
+            console.print("Run 'smart-money --save' on a token first.")
+            return
+        
+        table = Table(
+            title=f"Smart Money Wallets ({len(wallets)} shown)",
+            box=box.ROUNDED,
+        )
+        
+        table.add_column("#", justify="right", style="cyan", width=4)
+        table.add_column("Wallet", style="dim")
+        table.add_column("Label", justify="center")
+        table.add_column("Score", justify="right")
+        table.add_column("SOL Bal", justify="right")
+        table.add_column("Total PnL", justify="right", style="bold")
+        table.add_column("Win Rate", justify="right")
+        table.add_column("Trades", justify="right")
+        table.add_column("Monitor", justify="center")
+        
+        for i, w in enumerate(wallets, 1):
+            pnl_color = "green" if w["total_pnl"] >= 0 else "red"
+            monitor_icon = "✅" if w["is_monitored"] else "❌"
+            
+            table.add_row(
+                str(i),
+                format_address(w["address"]),
+                w["primary_label"],
+                f"{w['confidence_score']:.2f}",
+                f"{w['sol_balance']:,.2f}",
+                f"[{pnl_color}]{w['total_pnl']:+,.4f}[/{pnl_color}]",
+                f"{w['win_rate']:.1f}%",
+                str(w["total_trades"]),
+                monitor_icon,
+            )
+        
+        console.print(table)
+        
+        # Stats
+        stats = engine.storage.get_smart_money_stats()
+        console.print()
+        console.print("[bold]Database Statistics:[/bold]")
+        console.print(f"  • Total wallets: {stats['total_wallets']}")
+        console.print(f"  • Monitored: {stats['monitored_count']}")
+        console.print(f"  • Total PnL: {format_pnl(stats['total_pnl'], 4)}")
+        console.print(f"  • Avg Win Rate: {stats['avg_win_rate']:.1f}%")
+        
+        if stats['by_label']:
+            console.print()
+            console.print("[bold]By Label:[/bold]")
+            for label, count in sorted(stats['by_label'].items(), key=lambda x: -x[1]):
+                console.print(f"  • {label}: {count}")
+        
+    finally:
+        await engine.close()
+
+
+async def cmd_monitor_smart_money(args: argparse.Namespace) -> None:
+    """Monitor smart money wallet activity."""
+    console.print(Panel("👁️ Smart Money Activity Monitor", style="cyan"))
+    
+    engine = WalletTrackerEngine()
+    smart_tracker = SmartMoneyTracker(engine.storage)
+    
+    # Setup shutdown handler
+    shutdown_event = asyncio.Event()
+    
+    def signal_handler(sig, frame):
+        console.print("\n[yellow]Shutting down monitor...[/yellow]")
+        shutdown_event.set()
+    
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+    
+    try:
+        # Get monitored wallets
+        monitored = engine.storage.get_monitored_wallets()
+        
+        if not monitored:
+            console.print("[yellow]No wallets are being monitored.[/yellow]")
+            console.print("Run 'smart-money --save --monitor' on a token first.")
+            return
+        
+        console.print(f"[bold green]Monitoring {len(monitored)} wallets[/bold green]")
+        console.print(f"Polling interval: {args.interval}s")
+        console.print("Press Ctrl+C to stop\n")
+        
+        label_emoji = {
+            "smart_money": "🧠",
+            "whale": "🐋",
+            "developer": "👨‍💻",
+            "sniper": "🎯",
+            "diamond_hands": "💎",
+            "paper_hands": "📄",
+            "new_wallet": "🆕",
+            "copy_trader": "📋",
+            "mev_bot": "🤖",
+            "market_maker": "⚖️",
+            "unknown": "❓",
+        }
+        
+        last_check = 0
+        
+        while not shutdown_event.is_set():
+            # Check for new transactions
+            current_time = int(datetime.now().timestamp())
+            
+            for wallet_addr in monitored:
+                try:
+                    # Get recent transactions
+                    txs = await engine.helius.get_signatures(wallet_addr, limit=5)
+                    
+                    for tx in txs:
+                        tx_ts = tx.get("timestamp", 0)
+                        if tx_ts <= last_check:
+                            continue
+                        
+                        # Parse swap if any
+                        parsed = await engine.helius.get_parsed_transaction(tx["signature"])
+                        if not parsed:
+                            continue
+                        
+                        swap = engine.helius.parse_swap_event(parsed)
+                        if not swap:
+                            continue
+                        
+                        # Get wallet info
+                        wallet_info = engine.storage.get_smart_money_wallet(wallet_addr)
+                        label = wallet_info["primary_label"] if wallet_info else "unknown"
+                        emoji = label_emoji.get(label, "❓")
+                        
+                        # Get token info
+                        pair = await engine.dex.get_best_pair(swap.base_mint)
+                        symbol = pair.base_symbol if pair else swap.base_mint[:8]
+                        
+                        # Display activity
+                        side_emoji = "🟢" if swap.side == "BUY" else "🔴"
+                        time_str = datetime.now().strftime("%H:%M:%S")
+                        
+                        console.print(
+                            f"[{time_str}] {emoji} {side_emoji} "
+                            f"[bold]{label}[/bold] {format_address(wallet_addr)} "
+                            f"{swap.side} {swap.base_amount:,.2f} {symbol} "
+                            f"({swap.quote_amount:,.4f} SOL)"
+                        )
+                        
+                        # Record activity
+                        engine.storage.add_wallet_activity(
+                            wallet=wallet_addr,
+                            activity_type="swap",
+                            timestamp=tx_ts,
+                            token_mint=swap.base_mint,
+                            token_symbol=symbol,
+                            side=swap.side,
+                            amount=swap.base_amount,
+                            value_sol=swap.quote_amount,
+                            value_usd=swap.quote_amount * 180,  # Approximate
+                            tx_signature=swap.signature,
+                        )
+                        
+                except Exception as e:
+                    logger.debug(f"Error checking wallet {wallet_addr}: {e}")
+            
+            last_check = current_time
+            
+            # Wait for interval or shutdown
+            try:
+                await asyncio.wait_for(shutdown_event.wait(), timeout=args.interval)
+            except asyncio.TimeoutError:
+                pass
+        
+    finally:
+        await engine.close()
+        console.print("[green]✓ Monitor stopped[/green]")
+
+
 async def cmd_bot(args: argparse.Namespace) -> None:
     """Run as interactive Telegram bot."""
     settings = get_settings()
@@ -398,6 +755,13 @@ async def cmd_bot(args: argparse.Namespace) -> None:
             "Get detailed PnL for a specific wallet.\n\n"
             "<b>/leaderboard</b> &lt;mint&gt;\n"
             "Show top 20 most profitable wallets.\n\n"
+            "<b>🧠 Smart Money Commands:</b>\n\n"
+            "<b>/smartmoney</b> &lt;mint&gt; [save]\n"
+            "Analyze and classify wallets. Add 'save' to store.\n\n"
+            "<b>/smartlist</b> [label]\n"
+            "List saved smart money wallets. Filter by label.\n\n"
+            "<b>/monitor</b> &lt;wallet&gt; [on/off]\n"
+            "Enable/disable monitoring for a wallet.\n\n"
             "💡 <i>Tip: You can send just a token mint address to auto-scan it.</i>",
             chat_id=str(message["chat"]["id"]),
         )
@@ -511,6 +875,195 @@ async def cmd_bot(args: argparse.Namespace) -> None:
         except Exception as e:
             await telegram.answer_callback(callback["id"], f"Error: {e}", show_alert=True)
     
+    # Smart Money Telegram commands
+    smart_tracker = SmartMoneyTracker(engine.storage)
+    
+    @telegram.command("smartmoney")
+    async def handle_smartmoney(message: dict, args: str):
+        """Analyze token and classify wallets."""
+        chat_id = str(message["chat"]["id"])
+        
+        if not args:
+            await telegram.send_message(
+                "Usage: /smartmoney <token_mint> [save]\n"
+                "Example: /smartmoney So11...abc save",
+                chat_id=chat_id
+            )
+            return
+        
+        parts = args.split()
+        mint = parts[0]
+        should_save = len(parts) > 1 and parts[1].lower() == "save"
+        
+        await telegram.send_message(f"🧠 Analyzing smart money for {mint[:8]}...", chat_id=chat_id)
+        
+        try:
+            # Analyze token
+            pair, wallet_stats = await engine.analyze_token(mint, scan_txs=3000, earliest_wallets=100)
+            
+            # Classify wallets
+            profiles = await smart_tracker.analyze_token_wallets(
+                mint=mint,
+                wallet_stats=wallet_stats,
+                current_price=pair.price_native,
+                helius_client=engine.helius,
+                solana_client=engine.solana,
+            )
+            
+            # Format results
+            label_emoji = {
+                WalletLabel.SMART_MONEY: "🧠",
+                WalletLabel.WHALE: "🐋",
+                WalletLabel.DEVELOPER: "👨‍💻",
+                WalletLabel.SNIPER: "🎯",
+                WalletLabel.DIAMOND_HANDS: "💎",
+                WalletLabel.PAPER_HANDS: "📄",
+                WalletLabel.NEW_WALLET: "🆕",
+                WalletLabel.COPY_TRADER: "📋",
+                WalletLabel.MEV_BOT: "🤖",
+                WalletLabel.MARKET_MAKER: "⚖️",
+                WalletLabel.UNKNOWN: "❓",
+            }
+            
+            # Top 10 by PnL
+            sorted_profiles = sorted(profiles, key=lambda p: p.total_pnl, reverse=True)[:10]
+            
+            msg = f"<b>🧠 Smart Money Analysis - {pair.base_symbol}</b>\n\n"
+            
+            for i, p in enumerate(sorted_profiles, 1):
+                emoji = label_emoji.get(p.primary_label, "❓")
+                pnl_sign = "+" if p.total_pnl >= 0 else ""
+                addr = f"{p.address[:6]}...{p.address[-4:]}"
+                
+                msg += (
+                    f"{i}. {emoji} <code>{addr}</code>\n"
+                    f"   Label: <b>{p.primary_label.value}</b> | Score: {p.confidence_score:.2f}\n"
+                    f"   PnL: <b>{pnl_sign}{p.total_pnl:.4f} SOL</b> | Win: {p.win_rate:.0f}%\n\n"
+                )
+            
+            # Summary
+            smart_count = len([p for p in profiles if p.primary_label == WalletLabel.SMART_MONEY])
+            whale_count = len([p for p in profiles if p.primary_label == WalletLabel.WHALE])
+            
+            msg += (
+                f"\n📊 <b>Summary:</b>\n"
+                f"• Total wallets: {len(profiles)}\n"
+                f"• Smart Money: {smart_count}\n"
+                f"• Whales: {whale_count}\n"
+            )
+            
+            await telegram.send_message(msg, chat_id=chat_id)
+            
+            # Save if requested
+            if should_save:
+                for p in profiles:
+                    engine.storage.add_smart_money_wallet(
+                        address=p.address,
+                        primary_label=p.primary_label.value,
+                        labels=[l.value for l in p.labels],
+                        confidence_score=p.confidence_score,
+                        sol_balance=p.sol_balance,
+                        total_pnl=p.total_pnl,
+                        win_rate=p.win_rate,
+                        total_trades=p.total_trades,
+                    )
+                await telegram.send_message(f"✅ Saved {len(profiles)} wallet profiles", chat_id=chat_id)
+            
+        except Exception as e:
+            await telegram.send_message(f"❌ Error: {e}", chat_id=chat_id)
+    
+    @telegram.command("smartlist")
+    async def handle_smartlist(message: dict, args: str):
+        """List saved smart money wallets."""
+        chat_id = str(message["chat"]["id"])
+        
+        parts = args.split() if args else []
+        label_filter = parts[0] if parts else None
+        
+        wallets = engine.storage.get_smart_money_wallets(
+            label=label_filter,
+            limit=20,
+            order_by="total_pnl",
+        )
+        
+        if not wallets:
+            await telegram.send_message(
+                "No smart money wallets found.\n"
+                "Use /smartmoney <mint> save to analyze and save wallets.",
+                chat_id=chat_id
+            )
+            return
+        
+        label_emoji = {
+            "smart_money": "🧠",
+            "whale": "🐋",
+            "developer": "👨‍💻",
+            "sniper": "🎯",
+            "diamond_hands": "💎",
+            "paper_hands": "📄",
+            "new_wallet": "🆕",
+            "copy_trader": "📋",
+            "mev_bot": "🤖",
+            "market_maker": "⚖️",
+            "unknown": "❓",
+        }
+        
+        msg = "<b>🧠 Smart Money Database</b>\n\n"
+        
+        for i, w in enumerate(wallets, 1):
+            emoji = label_emoji.get(w["primary_label"], "❓")
+            pnl_sign = "+" if w["total_pnl"] >= 0 else ""
+            addr = f"{w['address'][:6]}...{w['address'][-4:]}"
+            monitor = "👁️" if w["is_monitored"] else ""
+            
+            msg += (
+                f"{i}. {emoji} <code>{addr}</code> {monitor}\n"
+                f"   PnL: <b>{pnl_sign}{w['total_pnl']:.4f} SOL</b> | Win: {w['win_rate']:.0f}%\n"
+            )
+        
+        # Stats
+        stats = engine.storage.get_smart_money_stats()
+        msg += f"\n📊 Total: {stats['total_wallets']} wallets | Monitored: {stats['monitored_count']}"
+        
+        await telegram.send_message(msg, chat_id=chat_id)
+    
+    @telegram.command("monitor")
+    async def handle_monitor(message: dict, args: str):
+        """Toggle monitoring for a wallet."""
+        chat_id = str(message["chat"]["id"])
+        
+        if not args:
+            await telegram.send_message(
+                "Usage: /monitor <wallet_address> [on/off]\n"
+                "Example: /monitor ABC123...xyz on",
+                chat_id=chat_id
+            )
+            return
+        
+        parts = args.split()
+        wallet = parts[0]
+        action = parts[1].lower() if len(parts) > 1 else "on"
+        
+        # Check if wallet exists
+        existing = engine.storage.get_smart_money_wallet(wallet)
+        
+        if not existing:
+            await telegram.send_message(
+                f"Wallet not found in database.\n"
+                f"Use /smartmoney <mint> save first.",
+                chat_id=chat_id
+            )
+            return
+        
+        is_monitored = action == "on"
+        engine.storage.set_wallet_monitored(wallet, is_monitored)
+        
+        status = "enabled" if is_monitored else "disabled"
+        await telegram.send_message(
+            f"{'✅' if is_monitored else '❌'} Monitoring {status} for {wallet[:8]}...",
+            chat_id=chat_id
+        )
+    
     # Set bot commands
     await telegram.set_commands([
         ("start", "Start the bot"),
@@ -519,6 +1072,9 @@ async def cmd_bot(args: argparse.Namespace) -> None:
         ("stop", "Stop watching"),
         ("wallet", "Get wallet PnL"),
         ("leaderboard", "Show top wallets"),
+        ("smartmoney", "Analyze & classify smart money"),
+        ("smartlist", "List saved smart money wallets"),
+        ("monitor", "Toggle wallet monitoring"),
         ("help", "Show help"),
     ])
     
@@ -686,6 +1242,99 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run as interactive Telegram bot",
     )
     
+    # Smart Money command
+    smart = subparsers.add_parser(
+        "smart-money",
+        help="Analyze token and extract smart money wallets",
+    )
+    smart.add_argument(
+        "--mint", "-m",
+        required=True,
+        help="Token mint address",
+    )
+    smart.add_argument(
+        "--scan-txs",
+        type=int,
+        default=5000,
+        help="Number of pool transactions to scan (default: 5000)",
+    )
+    smart.add_argument(
+        "--earliest-wallets",
+        type=int,
+        default=200,
+        help="Number of earliest buyers to analyze (default: 200)",
+    )
+    smart.add_argument(
+        "--top",
+        type=int,
+        default=15,
+        help="Number of top wallets to display (default: 15)",
+    )
+    smart.add_argument(
+        "--save",
+        action="store_true",
+        help="Save wallet profiles to database",
+    )
+    smart.add_argument(
+        "--monitor",
+        action="store_true",
+        help="Enable monitoring for discovered wallets (requires --save)",
+    )
+    smart.add_argument(
+        "--export",
+        type=str,
+        default=None,
+        help="Export wallet data to CSV file",
+    )
+    
+    # Smart Money List command
+    smart_list = subparsers.add_parser(
+        "smart-money-list",
+        help="List saved smart money wallets",
+    )
+    smart_list.add_argument(
+        "--label", "-l",
+        type=str,
+        choices=["smart_money", "whale", "developer", "sniper", "diamond_hands", "paper_hands", "new_wallet", "copy_trader", "mev_bot", "market_maker"],
+        default=None,
+        help="Filter by wallet label",
+    )
+    smart_list.add_argument(
+        "--min-pnl",
+        type=float,
+        default=0.0,
+        help="Minimum total PnL filter (in SOL)",
+    )
+    smart_list.add_argument(
+        "--monitored-only",
+        action="store_true",
+        help="Show only monitored wallets",
+    )
+    smart_list.add_argument(
+        "--sort",
+        choices=["total_pnl", "win_rate", "total_trades", "sol_balance", "last_activity_ts"],
+        default="total_pnl",
+        help="Sort order (default: total_pnl)",
+    )
+    smart_list.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="Maximum wallets to show (default: 50)",
+    )
+    
+    # Monitor Smart Money command
+    monitor = subparsers.add_parser(
+        "monitor-smart-money",
+        help="Monitor smart money wallet activity in real-time",
+    )
+    monitor.add_argument(
+        "--interval",
+        type=float,
+        default=5.0,
+        help="Polling interval in seconds (default: 5.0)",
+    )
+    
     return parser
 
 
@@ -708,6 +1357,12 @@ def main() -> None:
         asyncio.run(cmd_leaderboard(args))
     elif args.command == "bot":
         asyncio.run(cmd_bot(args))
+    elif args.command == "smart-money":
+        asyncio.run(cmd_smart_money(args))
+    elif args.command == "smart-money-list":
+        asyncio.run(cmd_smart_money_list(args))
+    elif args.command == "monitor-smart-money":
+        asyncio.run(cmd_monitor_smart_money(args))
     else:
         parser.print_help()
 
