@@ -202,8 +202,93 @@ wallet_tracker/
 ├── telegram.py     # Telegram bot client
 ├── pnl.py          # PnL calculations (FIFO)
 ├── storage.py      # SQLite database
-└── smart_money.py  # Smart money detection & classification
+├── smart_money.py  # Smart money detection & classification
+└── phase1/         # Phase 1: Telegram Ingestion
+    ├── database.py   # PostgreSQL async database
+    ├── parser.py     # Message parsing for Graybot/Raybot
+    ├── ingestion.py  # Telethon-based Telegram listener
+    ├── config.py     # Phase 1 configuration
+    └── cli.py        # Phase 1 CLI commands
 ```
+
+## Phase 1: Telegram Ingestion
+
+Phase 1 provides foundational data ingestion from Telegram tracking bots (Graybot, Raybot).
+
+### Setup
+
+1. **Install dependencies**:
+   ```bash
+   pip install -e .
+   ```
+
+2. **Set up PostgreSQL**:
+   ```bash
+   createdb wallet_tracker
+   ```
+
+3. **Get Telegram API credentials** from [my.telegram.org](https://my.telegram.org)
+
+4. **Configure environment** (copy from `.env.example`):
+   ```bash
+   cp .env.example .env
+   # Edit .env with your credentials
+   ```
+
+### Phase 1 Commands
+
+```bash
+# Initialize database schema
+wallet-tracker phase1 init-db
+
+# Start live ingestion from Telegram channels
+wallet-tracker phase1 ingest
+
+# Fetch historical messages first, then listen
+wallet-tracker phase1 ingest --history --history-limit 500
+
+# View ingestion statistics
+wallet-tracker phase1 stats
+
+# List discovered wallets
+wallet-tracker phase1 wallets
+wallet-tracker phase1 wallets --source graybot --limit 100
+
+# List raw messages
+wallet-tracker phase1 messages
+wallet-tracker phase1 messages --unparsed --limit 50
+
+# Test message parser
+wallet-tracker phase1 parse-test "Wallet 7xKXtg... bought 1.5 SOL of \$BONK"
+```
+
+### Configuration
+
+Set in `.env`:
+```bash
+# PostgreSQL
+POSTGRES_HOST=localhost
+POSTGRES_PORT=5432
+POSTGRES_USER=postgres
+POSTGRES_PASSWORD=your_password
+POSTGRES_DATABASE=wallet_tracker
+
+# Telegram API (from my.telegram.org)
+TELEGRAM_API_ID=12345678
+TELEGRAM_API_HASH=your_api_hash
+TELEGRAM_PHONE=+1234567890
+
+# Channels to monitor (format: id:name:bot_type)
+TELEGRAM_CHANNELS=-1001234567890:GraybotAlerts:graybot,-1009876543210:RaybotAlerts:raybot
+```
+
+### Phase 1 Architecture
+
+- **Raw messages stored first** - Immutable storage, re-parsable at any time
+- **Idempotent operations** - Safe to re-run, duplicates handled gracefully
+- **No PnL calculations** - Phase 1 focuses only on data collection
+- **PostgreSQL + asyncpg** - High-performance async database access
+- **Telethon** - Listen to Telegram channels as a user (not bot)
 
 ## Performance Tips
 

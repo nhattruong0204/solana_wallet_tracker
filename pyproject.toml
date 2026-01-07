@@ -24,6 +24,12 @@ dependencies = [
     
     # Async utilities
     "asyncio-throttle>=1.0.2",
+    
+    # Phase 1: Telegram Ingestion
+    "telethon>=1.36.0",  # Telegram client for listening to channels
+    "asyncpg>=0.29.0",   # Async PostgreSQL driver
+    "sqlalchemy>=2.0.0", # SQL toolkit (Core only, no ORM)
+    "python-dotenv>=1.0.0",  # Environment configuration
 ]
 
 [project.optional-dependencies]

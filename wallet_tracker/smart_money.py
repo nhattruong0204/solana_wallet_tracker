@@ -638,7 +638,7 @@ class SmartMoneyTracker:
         self,
         mint: str,
         top_n: int = 15,
-        scan_txs: int = 5000,
+        scan_txs: Optional[int] = 5000,
         save_to_db: bool = False,
         add_to_watchlist: bool = False,
     ) -> list[WalletProfile]:
@@ -654,7 +654,7 @@ class SmartMoneyTracker:
         Args:
             mint: Token mint address
             top_n: Number of top traders to return (default 15)
-            scan_txs: Number of transactions to scan (default 5000)
+            scan_txs: Number of transactions to scan (default 5000, None for ALL)
             save_to_db: Save wallet profiles to smart_money_wallets table
             add_to_watchlist: Also add wallets to the regular watchlist for tracking
             
@@ -672,11 +672,13 @@ class SmartMoneyTracker:
         current_price = pair.price_native
         
         # Scan pool transactions
-        logger.info(f"Scanning {scan_txs} transactions from pool {pair.pair_address[:8]}...")
+        scan_limit = scan_txs if scan_txs else 999999
+        scan_msg = "ALL" if scan_txs is None else f"{scan_txs}"
+        logger.info(f"Scanning {scan_msg} transactions from pool {pair.pair_address[:8]}...")
         swaps = await self.helius.extract_pool_swaps(
             pool_address=pair.pair_address,
             target_mint=mint,
-            scan_txs=scan_txs,
+            scan_txs=scan_limit,
         )
         
         if not swaps:
@@ -775,6 +777,149 @@ class SmartMoneyTracker:
         
         logger.info(f"Found top {len(top_traders)} traders")
         return top_traders
+    
+    async def get_earliest_buyers(
+        self,
+        mint: str,
+        top_n: int = 20,
+        scan_txs: Optional[int] = None,
+        save_to_db: bool = False,
+    ) -> list[WalletProfile]:
+        """
+        Get the earliest buyers/investors of a token with their current PnL.
+        
+        Returns wallets sorted by first buy timestamp (earliest first).
+        
+        Args:
+            mint: Token mint address
+            top_n: Number of earliest buyers to return (default 20)
+            scan_txs: Number of transactions to scan (None for ALL)
+            save_to_db: Save wallet profiles to database
+            
+        Returns:
+            List of WalletProfile sorted by entry time (earliest first)
+        """
+        logger.info(f"Finding {top_n} earliest buyers for token {mint[:8]}...")
+        
+        # Get token info
+        pair = await self.dex.get_best_pair(mint)
+        if not pair:
+            raise ValueError(f"No trading pair found for {mint}")
+        
+        # Pool creation timestamp (in seconds)
+        token_creation_ts = pair.created_at / 1000 if pair.created_at > 10**10 else pair.created_at
+        current_price = pair.price_native
+        
+        # For earliest buyers, we want to go back to pool creation + buffer
+        # Add 5 minutes buffer to catch the first trades
+        stop_timestamp = int(token_creation_ts - 300) if scan_txs is None else None
+        
+        # Scan pool transactions with smart stopping
+        scan_limit = scan_txs if scan_txs else 999999
+        scan_msg = "ALL" if scan_txs is None else f"{scan_txs}"
+        logger.info(f"Scanning {scan_msg} transactions from pool {pair.pair_address[:8]}...")
+        if stop_timestamp:
+            logger.info(f"Will auto-stop at pool creation time to save API credits")
+        
+        swaps = await self.helius.extract_pool_swaps(
+            pool_address=pair.pair_address,
+            target_mint=mint,
+            scan_txs=scan_limit,
+            stop_at_timestamp=stop_timestamp,
+        )
+        
+        if not swaps:
+            logger.warning("No swap events found")
+            return []
+        
+        logger.info(f"Found {len(swaps)} swap events")
+        
+        # Group swaps by wallet and find first buy timestamp
+        swaps_by_wallet: dict[str, list] = defaultdict(list)
+        first_buy_ts: dict[str, int] = {}
+        
+        for swap in swaps:
+            swaps_by_wallet[swap.user].append(swap)
+            if swap.side == "BUY":
+                if swap.user not in first_buy_ts:
+                    first_buy_ts[swap.user] = swap.timestamp
+                else:
+                    first_buy_ts[swap.user] = min(first_buy_ts[swap.user], swap.timestamp)
+        
+        # Filter to only wallets that have bought
+        buyer_addresses = [addr for addr in swaps_by_wallet.keys() if addr in first_buy_ts]
+        
+        # Sort by first buy time
+        buyer_addresses.sort(key=lambda addr: first_buy_ts[addr])
+        
+        # Take top N earliest
+        earliest_addresses = buyer_addresses[:top_n]
+        
+        logger.info(f"Processing {len(earliest_addresses)} earliest buyers...")
+        
+        # Build wallet profiles
+        wallet_profiles: list[WalletProfile] = []
+        
+        # Process wallets in batches
+        batch_size = 20
+        for i in range(0, len(earliest_addresses), batch_size):
+            batch = earliest_addresses[i:i + batch_size]
+            
+            tasks = [
+                self._build_wallet_profile(
+                    address=addr,
+                    swaps=swaps_by_wallet[addr],
+                    mint=mint,
+                    current_price=current_price,
+                    token_creation_ts=token_creation_ts,
+                )
+                for addr in batch
+            ]
+            
+            profiles = await asyncio.gather(*tasks, return_exceptions=True)
+            
+            for profile in profiles:
+                if isinstance(profile, WalletProfile):
+                    # Classify the wallet
+                    profile = self.classifier.classify(profile, token_creation_ts)
+                    wallet_profiles.append(profile)
+        
+        # Save to database if requested
+        if save_to_db and wallet_profiles:
+            logger.info(f"Saving {len(wallet_profiles)} wallets to database...")
+            for profile in wallet_profiles:
+                self.storage.add_smart_money_wallet(
+                    address=profile.address,
+                    primary_label=profile.primary_label.value,
+                    labels=[l.value for l in profile.labels],
+                    confidence_score=profile.confidence_score,
+                    sol_balance=profile.sol_balance,
+                    total_pnl=profile.token_total_pnl,
+                    total_realized_pnl=profile.token_realized_pnl,
+                    win_rate=profile.win_rate,
+                    total_trades=profile.total_trades,
+                    winning_trades=profile.winning_trades,
+                    tokens_traded=1,
+                    first_seen_ts=profile.first_seen_ts,
+                    last_activity_ts=profile.last_activity_ts,
+                )
+                
+                # Store token-specific stats
+                self.storage.add_wallet_token_stats(
+                    wallet=profile.address,
+                    token_mint=mint,
+                    token_symbol=pair.base_symbol,
+                    entry_ts=profile.token_entry_ts,
+                    entry_price=profile.token_entry_price,
+                    holdings=profile.token_holdings,
+                    realized_pnl=profile.token_realized_pnl,
+                    unrealized_pnl=profile.token_unrealized_pnl,
+                    total_pnl=profile.token_total_pnl,
+                    roi_percent=profile.token_roi_percent,
+                )
+        
+        logger.info(f"Found {len(wallet_profiles)} earliest buyers")
+        return wallet_profiles
 
     async def monitor_smart_money_activity(
         self,

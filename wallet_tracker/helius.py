@@ -200,10 +200,14 @@ class HeliusClient:
             # Try to parse from token transfers if no swap event
             return HeliusClient._parse_swap_from_transfers(tx, target_mint)
         
-        # Extract user wallet
-        user = swap.get("nativeInput", {}).get("account") or \
-               swap.get("nativeOutput", {}).get("account") or \
-               swap.get("innerSwaps", [{}])[0].get("programInfo", {}).get("account") or ""
+        # Extract user wallet (with safe None handling)
+        native_input = swap.get("nativeInput") or {}
+        native_output = swap.get("nativeOutput") or {}
+        inner_swaps = swap.get("innerSwaps") or []
+        
+        user = native_input.get("account") or \
+               native_output.get("account") or \
+               (inner_swaps[0].get("programInfo", {}).get("account") if inner_swaps else "") or ""
         
         # Try to get user from token inputs/outputs
         if not user:
@@ -221,11 +225,9 @@ class HeliusClient:
         ts = int(tx.get("timestamp") or 0)
         slot = int(tx.get("slot") or 0)
         
-        # Parse token movements
+        # Parse token movements (reuse the variables we already defined above)
         token_inputs = swap.get("tokenInputs") or []
         token_outputs = swap.get("tokenOutputs") or []
-        native_input = swap.get("nativeInput") or {}
-        native_output = swap.get("nativeOutput") or {}
         
         native_in = float(native_input.get("amount", 0)) / 1e9  # lamports to SOL
         native_out = float(native_output.get("amount", 0)) / 1e9
@@ -364,14 +366,26 @@ class HeliusClient:
         pool_address: str,
         target_mint: str,
         scan_txs: int = 1000,
+        stop_at_timestamp: Optional[int] = None,
     ) -> list[SwapEvent]:
-        """Extract all swap events from a pool for a specific token."""
+        """Extract all swap events from a pool for a specific token.
+        
+        Args:
+            pool_address: Pool address to scan
+            target_mint: Token mint address
+            scan_txs: Max number of transactions to scan
+            stop_at_timestamp: Stop scanning when reaching this timestamp (for earliest buyer search)
+        """
         swaps: list[SwapEvent] = []
         
         async for tx in self.iter_address_transactions(pool_address, limit_total=scan_txs):
             swap = self.parse_swap_event(tx, target_mint)
             if swap:
                 swaps.append(swap)
+                # Early stop if we've gone back far enough (save API credits!)
+                if stop_at_timestamp and swap.timestamp <= stop_at_timestamp:
+                    logger.info(f"Reached target timestamp, stopping scan early (saved API credits!)")
+                    break
         
         # Sort oldest first
         swaps.sort(key=lambda s: (s.timestamp, s.signature))

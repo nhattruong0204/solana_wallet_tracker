@@ -28,6 +28,7 @@ from wallet_tracker.config import get_settings
 from wallet_tracker.tracker import WalletTrackerEngine
 from wallet_tracker.telegram import TelegramClient
 from wallet_tracker.smart_money import SmartMoneyTracker, WalletLabel
+from wallet_tracker.solscan import SolscanClient, ActivityTracker
 
 console = Console()
 logging.basicConfig(
@@ -527,12 +528,16 @@ async def cmd_top_traders(args: argparse.Namespace) -> None:
             console.print(f"[bold]Price:[/bold] ${pair.price_usd:,.8f} ({pair.price_native:.8f} SOL)")
             console.print()
         
+        # Determine scan limit
+        scan_limit = None if args.all else args.scan_txs
+        scan_msg = "ALL" if args.all else str(args.scan_txs)
+        
         # Fetch top traders
-        with console.status(f"[bold green]Scanning transactions and calculating PnL for top {args.top} traders..."):
+        with console.status(f"[bold green]Scanning {scan_msg} transactions and calculating PnL for top {args.top} traders..."):
             top_traders = await smart_tracker.get_top_traders(
                 mint=args.mint,
                 top_n=args.top,
-                scan_txs=args.scan_txs,
+                scan_txs=scan_limit,
                 save_to_db=True,  # Always save to database
                 add_to_watchlist=args.watchlist,
             )
@@ -646,10 +651,187 @@ async def cmd_top_traders(args: argparse.Namespace) -> None:
                     f.write(f"{p.address},{p.primary_label.value},{p.token_realized_pnl:.6f},{p.token_unrealized_pnl:.6f},{p.token_total_pnl:.6f},{p.token_roi_percent:.2f},{p.token_holdings:.6f},{p.total_trades}\n")
             console.print(f"[green]✓[/green] Exported to {export_path}")
         
-        # Tips
+        # Tips and warnings
+        console.print()
+        if not args.all and args.scan_txs < 10000:
+            console.print("[yellow]⚠️  Note: Only scanned most recent transactions. For more accurate results:[/yellow]")
+            console.print("[dim]   • Use --scan-txs 10000 (or higher) to scan more history[/dim]")
+            console.print("[dim]   • Use --all to scan ALL transactions (may take longer)[/dim]")
         console.print()
         console.print("[dim]💡 Tip: Use 'wallet-tracker smart-money-list' to view all saved wallets[/dim]")
         console.print("[dim]💡 Tip: Use 'wallet-tracker monitor-smart-money' to track their activity[/dim]")
+        
+    finally:
+        await engine.close()
+
+
+async def cmd_earliest_buyers(args: argparse.Namespace) -> None:
+    """Fetch earliest buyers/investors for a token with their current PnL."""
+    console.print(Panel(f"⚡ Earliest Buyers Analysis: [bold]{args.mint[:12]}...[/bold]", style="yellow"))
+    
+    engine = WalletTrackerEngine()
+    smart_tracker = SmartMoneyTracker(
+        storage=engine.storage,
+        helius_client=engine.helius,
+        dex_client=engine.dex,
+        solana_client=engine.solana,
+    )
+    
+    try:
+        # Get token info first for display
+        pair = await engine.dex.get_best_pair(args.mint)
+        if pair:
+            console.print(f"[bold]Token:[/bold] {pair.base_symbol} ({pair.base_name})")
+            console.print(f"[bold]Price:[/bold] ${pair.price_usd:,.8f} ({pair.price_native:.8f} SOL)")
+            
+            # Show token creation time
+            if pair.created_at:
+                from datetime import datetime
+                # Handle both seconds and milliseconds timestamps
+                ts = pair.created_at / 1000 if pair.created_at > 10**10 else pair.created_at
+                creation_time = datetime.fromtimestamp(ts)
+                console.print(f"[bold]Pool Created:[/bold] {creation_time.strftime('%Y-%m-%d %H:%M:%S UTC')}")
+            console.print()
+        
+        # Determine scan limit
+        scan_limit = None if args.all else args.scan_txs
+        scan_msg = "ALL" if args.all else str(args.scan_txs)
+        
+        # Fetch earliest buyers
+        with console.status(f"[bold yellow]Scanning {scan_msg} transactions to find first {args.top} buyers..."):
+            earliest = await smart_tracker.get_earliest_buyers(
+                mint=args.mint,
+                top_n=args.top,
+                scan_txs=scan_limit,
+                save_to_db=args.save,
+            )
+        
+        if not earliest:
+            console.print("[yellow]No buyers found for this token.[/yellow]")
+            return
+        
+        # Display results
+        symbol = pair.base_symbol if pair else "TOKEN"
+        
+        table = Table(
+            title=f"⚡ First {len(earliest)} Buyers - {symbol}",
+            box=box.ROUNDED,
+            show_header=True,
+            header_style="bold yellow",
+        )
+        
+        table.add_column("#", justify="right", style="cyan", width=4)
+        table.add_column("Wallet Address", style="dim")
+        table.add_column("Entry Time", justify="right")
+        table.add_column("Entry Price", justify="right")
+        table.add_column("Label", justify="center")
+        table.add_column("Total PnL", justify="right", style="bold")
+        table.add_column("ROI %", justify="right")
+        table.add_column("Still Holds", justify="center")
+        table.add_column("Trades", justify="right")
+        
+        label_emoji = {
+            WalletLabel.SMART_MONEY: "🧠",
+            WalletLabel.WHALE: "🐋",
+            WalletLabel.DEVELOPER: "👨‍💻",
+            WalletLabel.SNIPER: "🎯",
+            WalletLabel.DIAMOND_HANDS: "💎",
+            WalletLabel.PAPER_HANDS: "📄",
+            WalletLabel.NEW_WALLET: "🆕",
+            WalletLabel.BOT: "🤖",
+            WalletLabel.EARLY_BUYER: "⚡",
+            WalletLabel.INFLUENCER: "⭐",
+            WalletLabel.EXCHANGE: "🏦",
+            WalletLabel.UNKNOWN: "❓",
+        }
+        
+        total_pnl_sum = 0.0
+        still_holding_count = 0
+        
+        for i, profile in enumerate(earliest, 1):
+            # Calculate time since entry
+            if profile.token_entry_ts:
+                from datetime import datetime
+                entry_time = datetime.fromtimestamp(profile.token_entry_ts)
+                entry_str = entry_time.strftime("%Y-%m-%d %H:%M")
+            else:
+                entry_str = "Unknown"
+            
+            # PnL colors
+            total_color = "green" if profile.token_total_pnl >= 0 else "red"
+            roi_color = "green" if profile.token_roi_percent >= 0 else "red"
+            
+            emoji = label_emoji.get(profile.primary_label, "❓")
+            label_str = f"{emoji} {profile.primary_label.value}"
+            
+            still_holds = "✅" if profile.token_holdings > 0 else "❌"
+            if profile.token_holdings > 0:
+                still_holding_count += 1
+            
+            table.add_row(
+                str(i),
+                format_address(profile.address),
+                entry_str,
+                f"${profile.token_entry_price * (pair.price_usd / pair.price_native):.8f}" if pair and profile.token_entry_price > 0 else "N/A",
+                label_str,
+                f"[{total_color}]{profile.token_total_pnl:+,.4f}[/{total_color}] SOL",
+                f"[{roi_color}]{profile.token_roi_percent:+,.1f}%[/{roi_color}]",
+                still_holds,
+                str(profile.total_trades),
+            )
+            total_pnl_sum += profile.token_total_pnl
+        
+        console.print(table)
+        
+        # Summary stats
+        console.print()
+        avg_pnl = total_pnl_sum / len(earliest) if earliest else 0
+        profitable_count = sum(1 for t in earliest if t.token_total_pnl > 0)
+        avg_roi = sum(t.token_roi_percent for t in earliest) / len(earliest) if earliest else 0
+        
+        console.print("[bold]📊 Summary:[/bold]")
+        console.print(f"  • Earliest buyers analyzed: {len(earliest)}")
+        console.print(f"  • Still holding: {still_holding_count}/{len(earliest)} ({still_holding_count/len(earliest)*100:.1f}%)")
+        console.print(f"  • Profitable: {profitable_count}/{len(earliest)} ({profitable_count/len(earliest)*100:.1f}%)")
+        console.print(f"  • Combined PnL: {format_pnl(total_pnl_sum, 4)}")
+        console.print(f"  • Average PnL: {format_pnl(avg_pnl, 4)}")
+        console.print(f"  • Average ROI: {avg_roi:+,.1f}%")
+        
+        # Classification breakdown
+        label_counts: dict[str, int] = {}
+        for p in earliest:
+            label = p.primary_label.value
+            label_counts[label] = label_counts.get(label, 0) + 1
+        
+        console.print()
+        console.print("[bold]🏷️ Buyer Classification:[/bold]")
+        for label, count in sorted(label_counts.items(), key=lambda x: -x[1]):
+            emoji = label_emoji.get(WalletLabel(label), "❓")
+            console.print(f"  • {emoji} {label}: {count} wallets")
+        
+        # Save confirmation
+        if args.save:
+            console.print()
+            console.print(f"[green]✓[/green] Saved {len(earliest)} earliest buyers to database")
+        
+        # Export if requested
+        if args.export:
+            export_path = Path(args.export)
+            with open(export_path, "w") as f:
+                f.write("rank,address,entry_time,entry_price_sol,label,total_pnl,roi_percent,holdings,trades\n")
+                for i, p in enumerate(earliest, 1):
+                    entry_time = datetime.fromtimestamp(p.token_entry_ts).isoformat() if p.token_entry_ts else ""
+                    f.write(f"{i},{p.address},{entry_time},{p.token_entry_price:.8f},{p.primary_label.value},{p.token_total_pnl:.6f},{p.token_roi_percent:.2f},{p.token_holdings:.6f},{p.total_trades}\n")
+            console.print(f"[green]✓[/green] Exported to {export_path}")
+        
+        # Tips and warnings
+        console.print()
+        if not args.all and args.scan_txs < 10000:
+            console.print("[yellow]⚠️  Note: Limited scan may miss the very first buyers.[/yellow]")
+            console.print("[dim]   • Use --all to scan ALL transactions for complete history[/dim]")
+        console.print()
+        console.print("[dim]💡 Tip: Look for 'sniper' or 'early_buyer' labels - they got in very early![/dim]")
+        console.print("[dim]💡 Tip: Diamond hands (💎) are still holding their position[/dim]")
         
     finally:
         await engine.close()
@@ -1256,6 +1438,199 @@ async def cmd_bot(args: argparse.Namespace) -> None:
         console.print("[green]✓ Bot stopped[/green]")
 
 
+async def cmd_activity_summary(args: argparse.Namespace) -> None:
+    """Generate activity summary for multiple wallets over a time period."""
+    settings = get_settings()
+    
+    # Use Helius API key (already required for the app)
+    if not settings.helius_api_key:
+        console.print("[red]❌ HELIUS_API_KEY environment variable is required![/red]")
+        return
+    
+    # Load wallets from file or database
+    wallets = []
+    wallet_labels = {}
+    
+    if args.watchlist:
+        # Load from watchlist file
+        watchlist_path = Path(args.watchlist)
+        if not watchlist_path.exists():
+            console.print(f"[red]Watchlist file not found: {watchlist_path}[/red]")
+            return
+        
+        with open(watchlist_path, "r") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                # Support "address label" or just "address" format
+                parts = line.split(maxsplit=1)
+                addr = parts[0]
+                wallets.append(addr)
+                if len(parts) > 1:
+                    wallet_labels[addr] = parts[1]
+    
+    elif args.from_db:
+        # Load from smart money database
+        engine = WalletTrackerEngine()
+        try:
+            db_wallets = engine.storage.get_smart_money_wallets(
+                is_monitored=True if args.monitored_only else None,
+                limit=args.limit or 100,
+                order_by="total_pnl",
+            )
+            for w in db_wallets:
+                wallets.append(w["address"])
+                wallet_labels[w["address"]] = w.get("label") or w.get("primary_label", "")
+        finally:
+            await engine.close()
+    
+    else:
+        console.print("[red]Specify --watchlist <file> or --from-db to load wallets[/red]")
+        return
+    
+    if not wallets:
+        console.print("[yellow]No wallets found to analyze.[/yellow]")
+        return
+    
+    console.print(Panel(f"📊 Activity Summary Generator", style="blue"))
+    console.print(f"[bold]Wallets:[/bold] {len(wallets)}")
+    console.print(f"[bold]Time Range:[/bold] Last {args.hours} hours")
+    console.print()
+    
+    # Initialize Helius client for activity tracking
+    client = SolscanClient(
+        api_key=settings.helius_api_key,
+        max_concurrent=3,  # Conservative rate limit
+    )
+    
+    tracker = ActivityTracker(client, wallet_labels)
+    
+    try:
+        # Progress tracking
+        with console.status("[bold green]Fetching wallet activities...") as status:
+            def progress(current, total, wallet):
+                label = wallet_labels.get(wallet, wallet[:8])
+                status.update(f"[bold green]Fetching {current}/{total}: {label}...")
+            
+            await tracker.fetch_activities(
+                wallets=wallets,
+                hours=args.hours,
+                max_pages_per_wallet=args.max_pages,
+                progress_callback=progress,
+            )
+        
+        # Display summary
+        console.print()
+        active_count = len(tracker.get_active_wallets())
+        total_activities = len(tracker.all_activities)
+        
+        if total_activities == 0:
+            console.print("[yellow]No trading activity found in the specified time range.[/yellow]")
+            return
+        
+        console.print(f"[bold green]✓[/bold green] Found {total_activities} transactions from {active_count} active wallets")
+        console.print()
+        
+        # === Most Traded Tokens ===
+        top_tokens = tracker.get_top_traded_tokens(args.top_tokens)
+        if top_tokens:
+            table_tokens = Table(
+                title="🔥 Most Traded Tokens",
+                box=box.ROUNDED,
+                show_header=True,
+                header_style="bold magenta",
+            )
+            
+            table_tokens.add_column("Token", style="cyan")
+            table_tokens.add_column("Volume (SOL)", justify="right", style="bold")
+            table_tokens.add_column("Buy", justify="right", style="green")
+            table_tokens.add_column("Sell", justify="right", style="red")
+            table_tokens.add_column("Wallets", justify="right")
+            table_tokens.add_column("Txs", justify="right")
+            
+            for token in top_tokens:
+                wallet_count = len(token.wallets)
+                table_tokens.add_row(
+                    token.symbol,
+                    f"{token.total_volume_sol:.2f}",
+                    f"{token.buy_volume_sol:.2f}",
+                    f"{token.sell_volume_sol:.2f}",
+                    str(wallet_count),
+                    str(token.tx_count),
+                )
+            
+            console.print(table_tokens)
+            console.print()
+        
+        # === Top Performing Wallets ===
+        sorted_wallets = sorted(
+            tracker.get_active_wallets(),
+            key=lambda w: w.net_pnl_sol,
+            reverse=True
+        )
+        
+        if sorted_wallets:
+            table_wallets = Table(
+                title="💰 Wallet Performance",
+                box=box.ROUNDED,
+                show_header=True,
+                header_style="bold magenta",
+            )
+            
+            table_wallets.add_column("#", justify="right", style="dim", width=4)
+            table_wallets.add_column("Wallet", style="cyan")
+            table_wallets.add_column("Net P&L", justify="right", style="bold")
+            table_wallets.add_column("Bought", justify="right", style="red")
+            table_wallets.add_column("Sold", justify="right", style="green")
+            table_wallets.add_column("Txs", justify="right")
+            table_wallets.add_column("Tokens", justify="right")
+            
+            for i, wallet in enumerate(sorted_wallets[:args.top_wallets], 1):
+                pnl = wallet.net_pnl_sol
+                pnl_color = "green" if pnl >= 0 else "red"
+                sign = "+" if pnl >= 0 else ""
+                label = wallet.label or format_address(wallet.address)
+                
+                table_wallets.add_row(
+                    str(i),
+                    label,
+                    f"[{pnl_color}]{sign}{pnl:.2f}[/{pnl_color}]",
+                    f"{wallet.total_buy_sol:.2f}",
+                    f"{wallet.total_sell_sol:.2f}",
+                    str(wallet.tx_count),
+                    str(len(wallet.tokens_traded)),
+                )
+            
+            console.print(table_wallets)
+            console.print()
+        
+        # Export options
+        if args.export_text:
+            summary_text = tracker.generate_summary_text(args.hours)
+            with open(args.export_text, "w") as f:
+                f.write(summary_text)
+            console.print(f"[green]✓[/green] Exported plain text summary to {args.export_text}")
+        
+        if args.export_telegram:
+            bot_username = args.bot_username or "ray_blue_bot"
+            telegram_text = tracker.generate_telegram_summary(args.hours, bot_username)
+            with open(args.export_telegram, "w") as f:
+                f.write(telegram_text)
+            console.print(f"[green]✓[/green] Exported Telegram summary to {args.export_telegram}")
+        
+        # Display Telegram-ready summary if requested
+        if args.telegram_format:
+            console.print()
+            console.print(Panel("📱 Telegram Format (copy below):", style="blue"))
+            console.print()
+            bot_username = args.bot_username or "ray_blue_bot"
+            print(tracker.generate_telegram_summary(args.hours, bot_username))
+        
+    finally:
+        await client.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser."""
     parser = argparse.ArgumentParser(
@@ -1499,7 +1874,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--scan-txs",
         type=int,
         default=5000,
-        help="Number of pool transactions to scan (default: 5000)",
+        help="Number of pool transactions to scan (default: 5000, use 0 for ALL)",
+    )
+    top_traders.add_argument(
+        "--all",
+        action="store_true",
+        help="Scan ALL transactions (ignores --scan-txs, WARNING: may take a long time)",
     )
     top_traders.add_argument(
         "--watchlist",
@@ -1513,11 +1893,127 @@ def build_parser() -> argparse.ArgumentParser:
         help="Export results to CSV file",
     )
     
+    # Earliest Buyers command
+    earliest = subparsers.add_parser(
+        "earliest-buyers",
+        help="Find the first buyers/investors of a token with their current PnL",
+    )
+    earliest.add_argument(
+        "--mint", "-m",
+        required=True,
+        help="Token mint address",
+    )
+    earliest.add_argument(
+        "--top",
+        type=int,
+        default=20,
+        help="Number of earliest buyers to find (default: 20)",
+    )
+    earliest.add_argument(
+        "--scan-txs",
+        type=int,
+        default=10000,
+        help="Number of pool transactions to scan (default: 10000, use 0 for ALL)",
+    )
+    earliest.add_argument(
+        "--all",
+        action="store_true",
+        help="Scan ALL transactions (ignores --scan-txs, recommended for accurate results)",
+    )
+    earliest.add_argument(
+        "--save",
+        action="store_true",
+        help="Save wallet profiles to database",
+    )
+    earliest.add_argument(
+        "--export",
+        type=str,
+        default=None,
+        help="Export results to CSV file",
+    )
+    
+    # Activity Summary command
+    activity = subparsers.add_parser(
+        "activity-summary",
+        help="Generate trading activity summary for multiple wallets over a time period",
+    )
+    activity.add_argument(
+        "--watchlist", "-w",
+        type=str,
+        help="Path to watchlist file (one address per line, optional label after space)",
+    )
+    activity.add_argument(
+        "--from-db",
+        action="store_true",
+        help="Load wallets from smart money database",
+    )
+    activity.add_argument(
+        "--monitored-only",
+        action="store_true",
+        help="When using --from-db, only include monitored wallets",
+    )
+    activity.add_argument(
+        "--limit",
+        type=int,
+        default=100,
+        help="Max wallets to load from database (default: 100)",
+    )
+    activity.add_argument(
+        "--hours",
+        type=int,
+        default=24,
+        help="Time range in hours (default: 24)",
+    )
+    activity.add_argument(
+        "--max-pages",
+        type=int,
+        default=10,
+        help="Max pages to fetch per wallet (default: 10, 100 txs/page)",
+    )
+    activity.add_argument(
+        "--top-tokens",
+        type=int,
+        default=20,
+        help="Number of top tokens to display (default: 20)",
+    )
+    activity.add_argument(
+        "--top-wallets",
+        type=int,
+        default=30,
+        help="Number of top wallets to display (default: 30)",
+    )
+    activity.add_argument(
+        "--telegram-format",
+        action="store_true",
+        help="Display Telegram-ready summary",
+    )
+    activity.add_argument(
+        "--bot-username",
+        type=str,
+        default="ray_blue_bot",
+        help="Telegram bot username for deeplinks (default: ray_blue_bot)",
+    )
+    activity.add_argument(
+        "--export-telegram",
+        type=str,
+        help="Export Telegram summary to file",
+    )
+    activity.add_argument(
+        "--export-text",
+        type=str,
+        help="Export plain text summary to file",
+    )
+    
     return parser
 
 
 def main() -> None:
     """Main entry point."""
+    # Check for phase1 subcommand first
+    if len(sys.argv) > 1 and sys.argv[1] == "phase1":
+        from wallet_tracker.phase1.cli import run_phase1_cli
+        sys.exit(run_phase1_cli(sys.argv[2:]))
+    
     parser = build_parser()
     args = parser.parse_args()
     
@@ -1543,6 +2039,10 @@ def main() -> None:
         asyncio.run(cmd_monitor_smart_money(args))
     elif args.command == "top-traders":
         asyncio.run(cmd_top_traders(args))
+    elif args.command == "earliest-buyers":
+        asyncio.run(cmd_earliest_buyers(args))
+    elif args.command == "activity-summary":
+        asyncio.run(cmd_activity_summary(args))
     else:
         parser.print_help()
 

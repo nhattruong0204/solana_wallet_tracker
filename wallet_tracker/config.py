@@ -22,6 +22,7 @@ class Settings(BaseModel):
     # API Keys
     helius_api_key: str
     helius_ws_url: str = "wss://mainnet.helius-rpc.com"
+    solscan_api_key: Optional[str] = None  # Optional Solscan Pro API key
     
     # Solana RPC
     solana_rpc_url: str = "https://api.mainnet-beta.solana.com"
@@ -71,6 +72,7 @@ def get_settings() -> Settings:
     return Settings(
         helius_api_key=key,
         helius_ws_url=os.getenv("HELIUS_WS_URL", f"wss://mainnet.helius-rpc.com/?api-key={key}"),
+        solscan_api_key=os.getenv("SOLSCAN_API_KEY"),
         solana_rpc_url=os.getenv("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com"),
         solana_ws_url=os.getenv("SOLANA_WS_URL", "wss://api.mainnet-beta.solana.com"),
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN"),
